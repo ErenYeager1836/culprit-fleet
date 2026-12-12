@@ -92,11 +92,29 @@ serialize them (it renders text/TUI output, not network payloads).
 
 One real, slightly surprising consequence of depending on `culprit` as
 a library as-is: its `lib.rs` unconditionally includes the `gui` module
-on Linux, which pulls in `tray-icon`'s `gtk` feature and the `gtk`
-crate. The agent never touches that code path, but building it still
-needs GTK3 dev headers (`libgtk-3-dev`) -- see `agent/Dockerfile` and
-`.github/workflows/ci.yml`. Documented rather than silently worked
-around.
+on Linux, which pulls in `tray-icon`'s `gtk` feature, the `gtk` crate,
+and `eframe`/`egui` -- none of which a headless fleet agent has any use
+for. Before accepting that as a given, `culprit`'s `Cargo.toml` was
+checked for a way around it: it currently has **no `[features]` section
+at all** -- `gui`, `tray-icon`, `eframe`, `egui`, `gtk`, `notify-rust`,
+etc. are all plain, unconditional `[dependencies]` on Linux, with no
+`default-features = false` or feature flag that would let a downstream
+crate opt into "just the detection library" (`process_source`,
+`suspicious`, `persistence`, `rank`, `proc::*`) without also linking
+GTK. So `culprit-fleet-agent`'s Docker image really does need GTK3 dev
+headers to build (`libgtk-3-dev`, see `agent/Dockerfile` and
+`.github/workflows/ci.yml`) and links `libgtk-3.so` at runtime, purely
+as a side effect of depending on `culprit` at all -- confirmed by
+checking the actual `Cargo.toml`, not assumed.
+
+**This is a real, known improvement for `culprit` itself, scoped
+outside this repo**: splitting its `Cargo.toml` into a `core` (or
+default-off `gui`) feature so a library consumer like this agent can
+depend on `culprit = { git = "...", default-features = false }` and
+pull in only the detection logic. That change belongs in `culprit`'s
+own repository, not here -- this README records it rather than
+silently accepting the bloat or quietly patching around it from the
+outside.
 
 ### `miniraft` -- leader election, with an honest caveat
 
@@ -213,6 +231,11 @@ This brings up:
   there is no staged malware/miner process in this demo. The findings
   that do appear (if any) are whatever a nearly-idle container's own
   process table happens to produce.
+- **The agent's Docker image is bigger than it needs to be.** It links
+  GTK3 and builds `eframe`/`egui`/`tray-icon` it never calls, because
+  `culprit` currently has no Cargo feature split between its core
+  detection library and its GUI (see above) -- a real-world fix would
+  land in `culprit`, not here.
 - **No log compaction / snapshotting, no dynamic cluster membership.**
   The control-plane cluster is a fixed, statically-configured 3 nodes.
 - **No persistent Raft state across control-plane restarts.** A
