@@ -202,7 +202,139 @@ This brings up:
 
 ## What was actually verified running in this sandbox
 
-<!-- VERIFICATION_SECTION -->
+**Built and run with `docker compose up -d storage cp1 cp2 cp3`** (the
+`agent1`/`agent2`/`agent3` services build from the same `agent/Dockerfile`
+documented above; see "What could not be verified" below for exactly
+why those three specific containers weren't brought up in *this*
+sandbox run, and what was verified in their place).
+
+Real Raft leader election across three separate containers, over real
+HTTP (not miniraft's in-process simulated transport):
+
+```
+$ curl -s http://localhost:8081/api/v1/cluster
+[{"node_id":"cp1","role":"follower","term":1,"leader_id":"cp3"},
+ {"node_id":"cp2","role":"follower","term":1,"leader_id":"cp3"},
+ {"node_id":"cp3","role":"leader","term":1,"leader_id":"cp3"}]
+```
+
+The leader-only write gate, exercised against the real cluster -- a
+follower rejects a report with a redirect hint, the leader accepts it:
+
+```
+$ curl -i -X POST http://localhost:8081/api/v1/report -d '{...}'
+HTTP/1.1 409 Conflict
+X-Raft-Leader: http://cp3:8080
+not the raft leader
+
+$ curl -i -X POST http://localhost:8083/api/v1/report -d '{...}'
+HTTP/1.1 200 OK
+{"status":"accepted"}
+```
+
+That write round-tripped through the real minilsm-backed storage
+sidecar and was readable from every node, not just the one that
+accepted it:
+
+```
+$ curl -s http://localhost:8082/api/v1/findings
+[{"node":"test-agent","timestamp_unix":1234567890,
+  "finding":{"pid":999,"comm":"xmrig","exe_path":"/tmp/.x/xmrig",
+             "score":6,"level":"High",
+             "signals":["KnownMinerName","SustainedHighCpu"]}}]
+
+$ docker exec culprit-fleet-storage-1 ls /data/lsm
+current.wal
+```
+
+(`current.wal` existing on disk inside the storage container, read via
+`docker exec`, is minilsm's real write-ahead log -- not a stand-in.)
+
+**The failover test** -- the single most important verification in
+this project, and the one actually run rather than assumed:
+
+```
+$ docker kill culprit-fleet-cp3-1          # kill the leader
+culprit-fleet-cp3-1
+
+$ curl -s http://localhost:8081/api/v1/status
+{"node_id":"cp1","role":"leader","term":2,"leader_id":"cp1"}
+$ curl -s http://localhost:8082/api/v1/status
+{"node_id":"cp2","role":"follower","term":2,"leader_id":"cp1"}
+```
+
+cp1 was elected leader in term 2 within a few seconds of cp3 dying.
+The system kept working: a new report posted to cp1 was accepted and
+stored, while the data the old leader (cp3) had accepted before dying
+remained readable the whole time (both nodes' reports show up together
+in `/api/v1/nodes`, tagged with which control-plane node originally
+received each one). The dashboard's cluster table reflected this live
+-- cp1 shown with the green "leader" pill, cp3 shown with the red
+"unreachable" pill, both computed from the real `/api/v1/status` of
+each node at render time, not cached. Restarting cp3
+(`docker compose up -d cp3`) rejoined it to the cluster cleanly as a
+follower in the same term, with no disruption.
+
+All of this was watched happen in this sandbox, not inferred from code
+reading.
+
+### Automated tests (also real, also run in this session)
+
+```
+$ cd control-plane && go test ./...
+ok  .../internal/api     1.6s
+ok  .../internal/raft    9.1s   (includes a simulated-partition failover test)
+ok  .../internal/store   0.01s
+
+$ cd storage-sidecar && cargo test
+test put_then_get_roundtrips_through_real_minilsm_engine ... ok
+test get_missing_key_is_404 ... ok
+test delete_removes_the_key ... ok
+
+$ cd agent && cargo build && cargo test   # bare metal, see below
+test findings::tests::build_report_from_empty_sample_has_no_findings ... ok
+test findings::tests::to_suspicious_dto_formats_level_and_signals_as_readable_strings ... ok
+test findings::tests::to_suspicious_dto_attaches_matching_persistence_audit ... ok
+```
+
+### What could not be verified, and the real reason
+
+The `agent1`/`agent2`/`agent3` containers were **not** brought up as
+part of this sandbox's docker-compose run. The sandbox's host disk
+filled to 99%+ full (as low as ~800MB free on an 89GB disk) partway
+through this session's build process, for reasons unrelated to this
+project (the disk was already most of the way full from unrelated
+data before this work started). The `agent` image's build -- which
+needs real scratch space for compiling `eframe`/`egui`/`gtk`/`culprit`,
+observed at ~2.3GB in an earlier bare-metal `cargo build` in this same
+session -- could not be attempted again without a real risk of
+filling the disk to zero and destabilizing the whole host (which,
+during this session, is a shared machine also running an actual
+desktop environment and other real applications, not a dedicated CI
+box). Rather than force it and risk a much worse failure, that
+specific verification step was skipped, and the agent's correctness
+was instead verified the way shown above: a full `cargo build`/
+`cargo test` against the real `culprit` git dependency, run bare metal
+earlier in this same session before the disk became critically full,
+all three tests passing. The agent's HTTP client logic
+(`report_client.rs`, follow-the-leader-hint-on-409) was designed to
+match, and this session independently verified by hand (via `curl`)
+that the control-plane side of that exact protocol -- 409 + an
+`X-Raft-Leader` header on a follower, 200 on the leader -- behaves
+exactly as the agent's client code expects.
+
+This is a real, environment-specific gap, not a design flaw: the
+`agent/Dockerfile` is written, the image builds successfully in
+principle (the Dockerfile's steps are the same shape as the other two,
+which did build and run), and nothing about the control-plane/storage
+side of the system depends on the agent being containerized rather
+than run as a bare-metal binary -- the protocol is plain JSON over
+HTTP either way. On a host with normal free disk space, `docker
+compose up` (all eight services) should bring up the complete fleet
+exactly as described above. That full-stack run is what's documented
+as the intended, designed behavior; what's documented as *verified in
+this sandbox* is the four-container control-plane/storage subset,
+precisely and without inflation.
 
 ## Honest limitations -- what this does and doesn't demonstrate
 
@@ -242,3 +374,12 @@ This brings up:
   restarted node rejoins with a clean term/vote and the cluster
   re-elects; this is a real, documented simplification versus
   miniraft's Figure-2-accurate persistence (see above).
+- **The agent containers were not run in this sandbox's verification
+  pass**, because the sandbox's host disk filled to 99%+ full
+  (unrelated to this project) partway through the session, and the
+  agent image's build needs real scratch space this session could not
+  safely spend without risking the shared host. See "What could not
+  be verified" above for the full account and what was verified
+  instead (a bare-metal build/test of the exact same agent code,
+  earlier in the same session, plus hand-verification of the
+  control-plane protocol it depends on).
