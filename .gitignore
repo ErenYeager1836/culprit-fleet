@@ -1,0 +1,6 @@
+/target/
+**/target/
+/control-plane/control-plane
+/data/
+*.swp
+.DS_Store

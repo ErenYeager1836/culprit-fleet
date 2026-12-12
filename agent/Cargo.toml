@@ -1,0 +1,20 @@
+[package]
+name = "culprit-fleet-agent"
+version = "0.1.0"
+edition = "2021"
+description = "Fleet agent: periodically samples a machine with culprit's detection engine and reports structured findings to the culprit-fleet control plane over HTTP."
+license = "MIT"
+
+[[bin]]
+name = "culprit-fleet-agent"
+path = "src/main.rs"
+
+[dependencies]
+# Reused as a real dependency, not vendored: the agent is a fourth
+# consumer of culprit's existing core library (after the CLI, TUI, and
+# GUI), exactly like culprit's own GUI was built as the third. See
+# README for exactly which modules are used.
+culprit = { git = "https://github.com/ErenYeager1836/culprit" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }

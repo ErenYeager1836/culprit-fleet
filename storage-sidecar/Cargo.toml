@@ -1,0 +1,19 @@
+[package]
+name = "culprit-fleet-storage-sidecar"
+version = "0.1.0"
+edition = "2021"
+description = "Thin HTTP front-end over minilsm, used as the real persistence layer for culprit-fleet's control plane. Exists because the control plane is Go and minilsm is Rust -- this binary is the IPC boundary described in culprit-fleet's README, verified actually working rather than assumed."
+license = "MIT"
+
+[[bin]]
+name = "culprit-fleet-storage-sidecar"
+path = "src/main.rs"
+
+[dependencies]
+# Reused as a real dependency, not vendored/reimplemented.
+minilsm = { git = "https://github.com/ErenYeager1836/minilsm" }
+tiny_http = "0.12"
+
+[dev-dependencies]
+ureq = "2"
+tempfile = "3"
