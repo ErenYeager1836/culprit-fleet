@@ -1,0 +1,108 @@
+services:
+  storage:
+    build:
+      context: ./storage-sidecar
+    environment:
+      STORAGE_DATA_DIR: /data/lsm
+      STORAGE_HTTP_ADDR: 0.0.0.0:7070
+    volumes:
+      - storage-data:/data
+    networks:
+      - fleet
+
+  cp1:
+    build:
+      context: ./control-plane
+    environment:
+      NODE_ID: cp1
+      HTTP_ADDR: ":8080"
+      PEERS: "cp1=http://cp1:8080,cp2=http://cp2:8080,cp3=http://cp3:8080"
+      STORAGE_BACKEND: lsm-sidecar
+      STORAGE_SIDECAR_URL: "http://storage:7070"
+    ports:
+      - "8081:8080"
+    depends_on:
+      - storage
+    networks:
+      - fleet
+
+  cp2:
+    build:
+      context: ./control-plane
+    environment:
+      NODE_ID: cp2
+      HTTP_ADDR: ":8080"
+      PEERS: "cp1=http://cp1:8080,cp2=http://cp2:8080,cp3=http://cp3:8080"
+      STORAGE_BACKEND: lsm-sidecar
+      STORAGE_SIDECAR_URL: "http://storage:7070"
+    ports:
+      - "8082:8080"
+    depends_on:
+      - storage
+    networks:
+      - fleet
+
+  cp3:
+    build:
+      context: ./control-plane
+    environment:
+      NODE_ID: cp3
+      HTTP_ADDR: ":8080"
+      PEERS: "cp1=http://cp1:8080,cp2=http://cp2:8080,cp3=http://cp3:8080"
+      STORAGE_BACKEND: lsm-sidecar
+      STORAGE_SIDECAR_URL: "http://storage:7070"
+    ports:
+      - "8083:8080"
+    depends_on:
+      - storage
+    networks:
+      - fleet
+
+  agent1:
+    build:
+      context: ./agent
+    environment:
+      AGENT_NODE_NAME: agent1
+      SAMPLE_INTERVAL_SECS: "5"
+      CONTROL_PLANE_URLS: "http://cp1:8080,http://cp2:8080,http://cp3:8080"
+    depends_on:
+      - cp1
+      - cp2
+      - cp3
+    networks:
+      - fleet
+
+  agent2:
+    build:
+      context: ./agent
+    environment:
+      AGENT_NODE_NAME: agent2
+      SAMPLE_INTERVAL_SECS: "5"
+      CONTROL_PLANE_URLS: "http://cp1:8080,http://cp2:8080,http://cp3:8080"
+    depends_on:
+      - cp1
+      - cp2
+      - cp3
+    networks:
+      - fleet
+
+  agent3:
+    build:
+      context: ./agent
+    environment:
+      AGENT_NODE_NAME: agent3
+      SAMPLE_INTERVAL_SECS: "5"
+      CONTROL_PLANE_URLS: "http://cp1:8080,http://cp2:8080,http://cp3:8080"
+    depends_on:
+      - cp1
+      - cp2
+      - cp3
+    networks:
+      - fleet
+
+networks:
+  fleet:
+    driver: bridge
+
+volumes:
+  storage-data:
