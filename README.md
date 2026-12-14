@@ -383,3 +383,7 @@ precisely and without inflation.
   instead (a bare-metal build/test of the exact same agent code,
   earlier in the same session, plus hand-verification of the
   control-plane protocol it depends on).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
