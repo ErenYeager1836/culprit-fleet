@@ -2,7 +2,7 @@
 name = "culprit-fleet-storage-sidecar"
 version = "0.1.0"
 edition = "2021"
-description = "Thin HTTP front-end over minilsm, used as the real persistence layer for culprit-fleet's control plane. Exists because the control plane is Go and minilsm is Rust -- this binary is the IPC boundary described in culprit-fleet's README, verified actually working rather than assumed."
+description = "HTTP key-value front-end over minilsm, used as the persistence layer of the culprit-fleet control plane."
 license = "MIT"
 
 [[bin]]

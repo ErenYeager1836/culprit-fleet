@@ -7,16 +7,14 @@ highly-available control-plane cluster, which persists them through a
 [`minilsm`](https://github.com/ErenYeager1836/minilsm)-backed storage
 sidecar and serves a live dashboard and Prometheus metrics.
 
-This is the integration/composition capstone of a portfolio built
-across several independently-tested repos
+This project composes three separately tested repositories
 ([`culprit`](https://github.com/ErenYeager1836/culprit),
 [`miniraft`](https://github.com/ErenYeager1836/miniraft),
-[`minilsm`](https://github.com/ErenYeager1836/minilsm)). The point of
-this repo is *not* to re-prove those components are individually
-correct (they have their own test suites and READMEs for that) -- it's
-to actually wire them together into something that looks like a real
-deployable system, and to verify that composition really works rather
-than just asserting it.
+[`minilsm`](https://github.com/ErenYeager1836/minilsm)) into one
+deployable system. Each component has its own test suite; the tests here
+cover the composition: leader election over a real network, the
+leader-only write path, persistence through the sidecar, and failover
+with live agents (see [Verification](#verification)).
 
 ## Architecture
 
@@ -59,7 +57,7 @@ than just asserting it.
   node (reads are safe anywhere); only /api/v1/report is leader-gated.
 ```
 
-## How each prior project is actually reused
+## How the component projects are reused
 
 ### `culprit` -- the agent's detection engine
 
@@ -90,253 +88,149 @@ exists purely to turn culprit's internal (non-`Serialize`) types into a
 versioned JSON wire format, since culprit itself never had a reason to
 serialize them (it renders text/TUI output, not network payloads).
 
-One real, slightly surprising consequence of depending on `culprit` as
-a library as-is: its `lib.rs` unconditionally includes the `gui` module
-on Linux, which pulls in `tray-icon`'s `gtk` feature, the `gtk` crate,
-and `eframe`/`egui` -- none of which a headless fleet agent has any use
-for. Before accepting that as a given, `culprit`'s `Cargo.toml` was
-checked for a way around it: it currently has **no `[features]` section
-at all** -- `gui`, `tray-icon`, `eframe`, `egui`, `gtk`, `notify-rust`,
-etc. are all plain, unconditional `[dependencies]` on Linux, with no
-`default-features = false` or feature flag that would let a downstream
-crate opt into "just the detection library" (`process_source`,
-`suspicious`, `persistence`, `rank`, `proc::*`) without also linking
-GTK. So `culprit-fleet-agent`'s Docker image really does need GTK3 dev
-headers to build (`libgtk-3-dev`, see `agent/Dockerfile` and
-`.github/workflows/ci.yml`) and links `libgtk-3.so` at runtime, purely
-as a side effect of depending on `culprit` at all -- confirmed by
-checking the actual `Cargo.toml`, not assumed.
+Depending on `culprit` as a library has one cost. Its `lib.rs` always
+includes the `gui` module on Linux, which pulls in `tray-icon` with the
+`gtk` feature, the `gtk` crate, and `eframe`/`egui`. `culprit`'s
+`Cargo.toml` has no `[features]` section, so a downstream crate cannot
+opt out of the GUI dependencies. The agent therefore needs GTK3 headers
+to build (`libgtk-3-dev`, see `agent/Dockerfile` and
+`.github/workflows/ci.yml`) and links `libgtk-3.so` at runtime even
+though it never calls GUI code.
 
-**This is a real, known improvement for `culprit` itself, scoped
-outside this repo**: splitting its `Cargo.toml` into a `core` (or
-default-off `gui`) feature so a library consumer like this agent can
-depend on `culprit = { git = "...", default-features = false }` and
-pull in only the detection logic. That change belongs in `culprit`'s
-own repository, not here -- this README records it rather than
-silently accepting the bloat or quietly patching around it from the
-outside.
+The fix belongs in `culprit`: a default-on `gui` feature, so the agent
+could use `culprit = { git = "...", default-features = false }`.
 
-### `miniraft` -- leader election, with an honest caveat
+### `miniraft` -- leader election over HTTP
 
-**This does not import and run `miniraft`'s `raft.Make()`/`Network`
-unmodified**, and that's worth being precise about rather than
-glossing over. `miniraft/raft/network.go`'s `Network` type is, by its
-own doc comment, an **in-process simulated transport** -- its handler
-map holds other servers' `*Raft` Go values living in the same process
-memory, with no transport interface to swap in. `Raft.Make()` calls
-`rf.net.SendRequestVote`/`SendAppendEntries` directly on that concrete
-type. There is no way to drive it across real container boundaries
-without modifying miniraft's source -- confirmed by reading the code,
-not assumed.
+The control plane does not run `miniraft`'s `raft.Make()` directly.
+`miniraft/raft/network.go`'s `Network` is an in-process simulated
+transport: its handler map holds the other servers' `*Raft` values in
+the same process, and `Raft.Make()` calls `SendRequestVote` /
+`SendAppendEntries` on that concrete type. There is no transport
+interface to swap for a network one without changing `miniraft`.
 
-So `control-plane/internal/raft/raft.go` is a **faithful but smaller
-reimplementation** of miniraft's election/heartbeat algorithm (same
-term/role state machine, the same randomized-election-timeout approach
-to avoiding split votes, the same "grant at most one vote per term" and
-"higher term always wins" rules) wired to a **real `net/http` transport**
-(`transport_http.go`) instead of an in-memory one. It is deliberately
-*smaller* than miniraft's full implementation:
+`control-plane/internal/raft/raft.go` is therefore a smaller
+reimplementation of miniraft's election and heartbeat algorithm (the
+same term/role state machine, randomized election timeouts, at most one
+vote per term, higher term always wins) on a `net/http` transport
+(`transport_http.go`). It is deliberately narrower than miniraft:
 
-- No replicated log, no commit index, no log entries in `AppendEntries`.
-  The only thing this cluster needs cluster-wide agreement on is *who
-  is currently allowed to accept writes*, not an ordered command log --
-  which is also exactly the scope the project brief asked for ("using
-  Raft for leader election... only the leader accepts writes").
-- No persistent term/vote storage across restarts. A restarted
-  control-plane node simply rejoins and the cluster re-elects.
+- No replicated log, no commit index, no entries in `AppendEntries`.
+  The cluster only needs agreement on which node may accept writes, not
+  an ordered command log.
+- No persistent term/vote storage. A restarted node rejoins and the
+  cluster re-elects if needed.
 
-Everything else -- the correctness properties the tests in
-`control-plane/internal/raft/raft_test.go` check (exactly one leader
-per term, votes granted at most once per term, a higher term always
-converts to follower, a new leader gets elected after the old one is
-partitioned) -- follows the same rules miniraft implements and tests
-for its own, larger scope.
+The tests in `control-plane/internal/raft/raft_test.go` check the same
+safety rules miniraft tests for its larger scope: one leader per term,
+at most one vote per term, a higher term forces a step-down, and a new
+leader is elected after the old one is partitioned.
 
-### `minilsm` -- the real persistence layer, across a language boundary
+### `minilsm` -- persistence across a language boundary
 
-The control plane is Go; `minilsm` is a Rust library with no C-ABI
-surface. Rather than silently skip this or fake it, `storage-sidecar/`
-is a small Rust binary that:
+The control plane is Go and `minilsm` is a Rust library with no C ABI,
+so `storage-sidecar/` is a small Rust binary that depends on it:
 
 ```toml
 minilsm = { git = "https://github.com/ErenYeager1836/minilsm" }
 ```
 
-...and exposes `LsmEngine::get`/`put`/`delete` over a minimal HTTP API
-(`PUT/GET/DELETE /kv/<key>`). The Go control plane's `LsmStore`
-(`control-plane/internal/store/lsmstore.go`) talks to it exactly like
-any other backing service. This is the IPC-boundary option the project
-brief called out as the fallback when a cross-language dependency isn't
-practical directly -- and it's wired up and tested, not just described:
-see `storage-sidecar/tests/http_test.rs` (round-trips through a *real*
-`minilsm::LsmEngine` on disk) and the docker-compose verification below
-(the control plane really does read/write through it at runtime).
+and exposes `LsmEngine::get`/`put`/`delete` as `PUT/GET/DELETE
+/kv/<key>`. The control plane's `LsmStore`
+(`control-plane/internal/store/lsmstore.go`) talks to it like any other
+backing service. `storage-sidecar/tests/http_test.rs` round-trips
+through a real `minilsm::LsmEngine` on disk.
 
-`minilsm`'s engine has no range-scan/list operation (by its own design
--- see its README), so `LsmStore` keeps small JSON index values
-(`nodeindex`, `findingindex`) listing the other keys that exist, rather
-than pretending the underlying engine supports something it doesn't.
+The sidecar was written against minilsm 0.1, which had no range scan,
+so `LsmStore` keeps small JSON index values (`nodeindex`,
+`findingindex`) that list the other keys. minilsm 0.2 added `scan()`;
+switching the sidecar to a prefix scan would remove the index keys.
 
-If `STORAGE_BACKEND` isn't set to `lsm-sidecar`, the control plane falls
-back to `MemStore`, a plain in-process map -- used by the Go unit tests
-(`internal/store/memstore_test.go`) so they don't need the Rust sidecar
-built just to test index/retention logic.
+If `STORAGE_BACKEND` isn't `lsm-sidecar`, the control plane uses
+`MemStore`, an in-process map. The Go unit tests
+(`internal/store/memstore_test.go`) use it so they don't need the Rust
+sidecar.
 
 ## Running it locally
+
+### With Docker Compose
 
 ```sh
 docker compose build
 docker compose up
 ```
 
-This brings up:
+This starts:
 
-- `storage`: the minilsm-backed storage sidecar (no published port --
-  internal to the compose network).
-- `cp1`, `cp2`, `cp3`: the Raft-elected control-plane cluster, dashboards
-  on `localhost:8081`, `localhost:8082`, `localhost:8083` respectively
-  (any of the three shows the same cluster-wide view).
-- `agent1`, `agent2`, `agent3`: fleet agents, each sampling its own
-  container and reporting every 5 seconds to whichever control-plane
-  node is currently leader.
+- `storage`: the minilsm storage sidecar (internal to the compose
+  network, no published port).
+- `cp1`, `cp2`, `cp3`: the control-plane cluster, with dashboards on
+  `localhost:8081`, `localhost:8082` and `localhost:8083`. Any node shows
+  the same cluster-wide view.
+- `agent1`, `agent2`, `agent3`: agents that sample their own container
+  and report every 5 seconds to the current leader.
 
-## What was actually verified running in this sandbox
+### Without Docker
 
-**Built and run with `docker compose up -d storage cp1 cp2 cp3`** (the
-`agent1`/`agent2`/`agent3` services build from the same `agent/Dockerfile`
-documented above; see "What could not be verified" below for exactly
-why those three specific containers weren't brought up in *this*
-sandbox run, and what was verified in their place).
+`scripts/e2e.py` runs the same topology as local processes (one sidecar,
+three control-plane nodes, three agents) and checks it end to end:
 
-Real Raft leader election across three separate containers, over real
-HTTP (not miniraft's in-process simulated transport):
-
-```
-$ curl -s http://localhost:8081/api/v1/cluster
-[{"node_id":"cp1","role":"follower","term":1,"leader_id":"cp3"},
- {"node_id":"cp2","role":"follower","term":1,"leader_id":"cp3"},
- {"node_id":"cp3","role":"leader","term":1,"leader_id":"cp3"}]
+```sh
+(cd storage-sidecar && cargo build --release)
+(cd agent && cargo build --release)          # needs libgtk-3-dev
+(cd control-plane && go build -o ../cp ./cmd/control-plane)
+python3 scripts/e2e.py --cp ./cp \
+  --sidecar storage-sidecar/target/release/culprit-fleet-storage-sidecar \
+  --agent agent/target/release/culprit-fleet-agent
 ```
 
-The leader-only write gate, exercised against the real cluster -- a
-follower rejects a report with a redirect hint, the leader accepts it:
+## Verification
 
-```
-$ curl -i -X POST http://localhost:8081/api/v1/report -d '{...}'
-HTTP/1.1 409 Conflict
-X-Raft-Leader: http://cp3:8080
-not the raft leader
+`scripts/e2e.py` runs in CI on every push (the `e2e` job). It checks, in
+order:
 
-$ curl -i -X POST http://localhost:8083/api/v1/report -d '{...}'
-HTTP/1.1 200 OK
-{"status":"accepted"}
-```
+1. The three control-plane nodes elect one leader and agree on it.
+2. Reports from all three agents are readable from every node, which
+   means they went through the leader and the minilsm sidecar.
+3. A follower rejects `POST /api/v1/report` with `409` and an
+   `X-Raft-Leader` header naming the leader.
+4. Killing the leader elects a new one in a higher term, and the agents
+   follow the redirect: their next reports are accepted by the new
+   leader.
+5. The killed node, restarted, rejoins as a follower of the new leader.
 
-That write round-tripped through the real minilsm-backed storage
-sidecar and was readable from every node, not just the one that
-accepted it:
+Output of a local run:
 
-```
-$ curl -s http://localhost:8082/api/v1/findings
-[{"node":"test-agent","timestamp_unix":1234567890,
-  "finding":{"pid":999,"comm":"xmrig","exe_path":"/tmp/.x/xmrig",
-             "score":6,"level":"High",
-             "signals":["KnownMinerName","SustainedHighCpu"]}}]
-
-$ docker exec culprit-fleet-storage-1 ls /data/lsm
-current.wal
+```text
+[e2e] 1. leader elected: cp3 (term 1), all nodes agree
+[e2e] 2. reports from agent1 (96 processes), agent2 (96 processes), agent3 (96 processes) readable on cp1, cp2 and cp3
+[e2e] 3. follower cp1 rejects writes: 409, X-Raft-Leader: http://127.0.0.1:18083
+[e2e] 4. killed cp3; cp1 elected in term 2 after 3.0s
+[e2e]    agents kept reporting; latest reports accepted by cp1
+[e2e] 5. restarted cp3: role=follower, term=2, leader=cp1
+[e2e] PASS
 ```
 
-(`current.wal` existing on disk inside the storage container, read via
-`docker exec`, is minilsm's real write-ahead log -- not a stand-in.)
+Unit tests:
 
-**The failover test** -- the single most important verification in
-this project, and the one actually run rather than assumed:
-
-```
-$ docker kill culprit-fleet-cp3-1          # kill the leader
-culprit-fleet-cp3-1
-
-$ curl -s http://localhost:8081/api/v1/status
-{"node_id":"cp1","role":"leader","term":2,"leader_id":"cp1"}
-$ curl -s http://localhost:8082/api/v1/status
-{"node_id":"cp2","role":"follower","term":2,"leader_id":"cp1"}
-```
-
-cp1 was elected leader in term 2 within a few seconds of cp3 dying.
-The system kept working: a new report posted to cp1 was accepted and
-stored, while the data the old leader (cp3) had accepted before dying
-remained readable the whole time (both nodes' reports show up together
-in `/api/v1/nodes`, tagged with which control-plane node originally
-received each one). The dashboard's cluster table reflected this live
--- cp1 shown with the green "leader" pill, cp3 shown with the red
-"unreachable" pill, both computed from the real `/api/v1/status` of
-each node at render time, not cached. Restarting cp3
-(`docker compose up -d cp3`) rejoined it to the cluster cleanly as a
-follower in the same term, with no disruption.
-
-All of this was watched happen in this sandbox, not inferred from code
-reading.
-
-### Automated tests (also real, also run in this session)
-
-```
+```text
 $ cd control-plane && go test ./...
-ok  .../internal/api     1.6s
-ok  .../internal/raft    9.1s   (includes a simulated-partition failover test)
-ok  .../internal/store   0.01s
+ok  .../internal/api
+ok  .../internal/raft      (includes a simulated-partition failover test)
+ok  .../internal/store
 
 $ cd storage-sidecar && cargo test
 test put_then_get_roundtrips_through_real_minilsm_engine ... ok
 test get_missing_key_is_404 ... ok
 test delete_removes_the_key ... ok
 
-$ cd agent && cargo build && cargo test   # bare metal, see below
+$ cd agent && cargo test
 test findings::tests::build_report_from_empty_sample_has_no_findings ... ok
 test findings::tests::to_suspicious_dto_formats_level_and_signals_as_readable_strings ... ok
 test findings::tests::to_suspicious_dto_attaches_matching_persistence_audit ... ok
 ```
 
-### What could not be verified, and the real reason
-
-The `agent1`/`agent2`/`agent3` containers were **not** brought up as
-part of this sandbox's docker-compose run. The sandbox's host disk
-filled to 99%+ full (as low as ~800MB free on an 89GB disk) partway
-through this session's build process, for reasons unrelated to this
-project (the disk was already most of the way full from unrelated
-data before this work started). The `agent` image's build -- which
-needs real scratch space for compiling `eframe`/`egui`/`gtk`/`culprit`,
-observed at ~2.3GB in an earlier bare-metal `cargo build` in this same
-session -- could not be attempted again without a real risk of
-filling the disk to zero and destabilizing the whole host (which,
-during this session, is a shared machine also running an actual
-desktop environment and other real applications, not a dedicated CI
-box). Rather than force it and risk a much worse failure, that
-specific verification step was skipped, and the agent's correctness
-was instead verified the way shown above: a full `cargo build`/
-`cargo test` against the real `culprit` git dependency, run bare metal
-earlier in this same session before the disk became critically full,
-all three tests passing. The agent's HTTP client logic
-(`report_client.rs`, follow-the-leader-hint-on-409) was designed to
-match, and this session independently verified by hand (via `curl`)
-that the control-plane side of that exact protocol -- 409 + an
-`X-Raft-Leader` header on a follower, 200 on the leader -- behaves
-exactly as the agent's client code expects.
-
-This is a real, environment-specific gap, not a design flaw: the
-`agent/Dockerfile` is written, the image builds successfully in
-principle (the Dockerfile's steps are the same shape as the other two,
-which did build and run), and nothing about the control-plane/storage
-side of the system depends on the agent being containerized rather
-than run as a bare-metal binary -- the protocol is plain JSON over
-HTTP either way. On a host with normal free disk space, `docker
-compose up` (all eight services) should bring up the complete fleet
-exactly as described above. That full-stack run is what's documented
-as the intended, designed behavior; what's documented as *verified in
-this sandbox* is the four-container control-plane/storage subset,
-precisely and without inflation.
-
-## Honest limitations -- what this does and doesn't demonstrate
+## Limitations
 
 - **This is a local multi-container demo, not a multi-datacenter
   deployment.** All containers run on one Docker host on one bridge
@@ -357,7 +251,7 @@ precisely and without inflation.
   persistence independent of control-plane HA; a production version
   would need its own replication story.
 - **Agents monitor their own container's process namespace**, not the
-  Docker host's. culprit's detection logic is running for real against
+  Docker host's. culprit's detection logic runs against
   real `/proc` data, but what it sees is each container's own (mostly
   empty, by design) process list, not a genuinely compromised host --
   there is no staged malware/miner process in this demo. The findings
@@ -366,23 +260,14 @@ precisely and without inflation.
 - **The agent's Docker image is bigger than it needs to be.** It links
   GTK3 and builds `eframe`/`egui`/`tray-icon` it never calls, because
   `culprit` currently has no Cargo feature split between its core
-  detection library and its GUI (see above) -- a real-world fix would
+  detection library and its GUI (see above) -- the fix would
   land in `culprit`, not here.
 - **No log compaction / snapshotting, no dynamic cluster membership.**
   The control-plane cluster is a fixed, statically-configured 3 nodes.
 - **No persistent Raft state across control-plane restarts.** A
   restarted node rejoins with a clean term/vote and the cluster
-  re-elects; this is a real, documented simplification versus
+  re-elects; this is a simplification compared with
   miniraft's Figure-2-accurate persistence (see above).
-- **The agent containers were not run in this sandbox's verification
-  pass**, because the sandbox's host disk filled to 99%+ full
-  (unrelated to this project) partway through the session, and the
-  agent image's build needs real scratch space this session could not
-  safely spend without risking the shared host. See "What could not
-  be verified" above for the full account and what was verified
-  instead (a bare-metal build/test of the exact same agent code,
-  earlier in the same session, plus hand-verification of the
-  control-plane protocol it depends on).
 
 ## License
 

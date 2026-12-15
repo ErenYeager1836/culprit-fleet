@@ -53,15 +53,34 @@ jobs:
       - run: cargo build --release
       - run: cargo test --release
 
-  # The full docker-compose stack (3-node Raft cluster + agents + the
-  # minilsm storage sidecar) builds and runs correctly, including the
-  # leader-failover scenario -- but that is verified manually and
-  # documented with real command output in the README, not run here.
-  # Reasons: it needs real wall-clock time for Raft election timeouts
-  # and heartbeats to play out (tens of seconds, not a fast CI check),
-  # it builds five separate images (including a GTK-dependent one) on
-  # every run, and "kill a container, wait, check" is exactly the kind
-  # of timing-sensitive scenario that becomes flaky under CI's shared,
-  # unpredictably-throttled runners. Documented here rather than forced
-  # into a job that would be slow and occasionally flake for reasons
-  # that have nothing to do with a real regression.
+  e2e:
+    # Runs the whole topology as local processes (minilsm sidecar, three
+    # control-plane nodes, three agents) and checks election, the
+    # leader-only write path, persistence and failover.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install GTK3 dev headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            agent
+            storage-sidecar
+      - run: cargo build --release
+        working-directory: storage-sidecar
+      - run: cargo build --release
+        working-directory: agent
+      - run: go build -o ../cp ./cmd/control-plane
+        working-directory: control-plane
+      - run: >-
+          python3 scripts/e2e.py --cp ./cp
+          --sidecar storage-sidecar/target/release/culprit-fleet-storage-sidecar
+          --agent agent/target/release/culprit-fleet-agent
