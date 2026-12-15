@@ -1,10 +1,6 @@
-# The agent depends on culprit (git dependency) as a library. culprit's
-# lib.rs unconditionally includes its `gui` module on Linux, which pulls
-# in tray-icon's "gtk" feature + the gtk crate -- so building this image
-# genuinely needs GTK3 dev headers, even though the agent binary itself
-# never touches the GUI code path. Documented here rather than silently
-# worked around, since it's a real, slightly surprising consequence of
-# depending on culprit's library crate as-is.
+# culprit's lib.rs always includes its `gui` module on Linux (tray-icon
+# with the gtk feature), and culprit has no Cargo feature to turn it off,
+# so the build needs GTK3 headers even though the agent never uses the GUI.
 FROM rust:1-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgtk-3-dev pkg-config libssl-dev \
